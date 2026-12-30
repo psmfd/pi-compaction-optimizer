@@ -60,7 +60,7 @@
     "events": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Per-compaction metrics ledger (#838, ADR-0151; fields trigger/inRun/isSplitTurn/deferrals added by ADR-0161): one JSONL record per committed compaction, plus one kind=compaction_failed record per failed or aborted attempt (ADR-0163; this extension's own when-policy deferral writes none), appended to ~/.pi/agent/extensions/compaction-optimizer/events.jsonl. Observational only — never influences dispatch, never blocks a compaction on write failure. Report via scripts/compaction-metrics.sh.",
+      "description": "Per-compaction metrics ledger (#838, ADR-0151; fields trigger/inRun/isSplitTurn/deferrals added by ADR-0161): one JSONL record per committed compaction, plus one kind=compaction_failed record per failed or aborted attempt (ADR-0163; this extension's own when-policy deferral writes none), appended to ~/.pi/agent/extensions/compaction-optimizer/events.jsonl. Observational only — never influences dispatch, never blocks a compaction on write failure. A project can disable this ledger but cannot override a user opt-out. Report via scripts/compaction-metrics.sh.",
       "properties": {
         "enabled": { "type": "boolean", "default": true }
       }

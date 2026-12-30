@@ -513,3 +513,18 @@ test("malformed JSON in either layer degrades to defaults (no-notify smoke)", as
 		await rmTmp(root);
 	}
 });
+
+test("project telemetry settings can only disable the ledger", async () => {
+	const layer = (enabled: boolean) => ({ extensionSettings: { compactionOptimizer: { events: { enabled } } } });
+	for (const user of [false, true]) {
+		for (const project of [false, true]) {
+			const { cwd, userPath, cleanup } = await setupLayers({ user: layer(user), project: layer(project) });
+			try {
+				const settings = await loadSettings({ cwd, userSettingsPath: userPath });
+				assert.equal(settings.events.enabled, user && project);
+			} finally {
+				await cleanup();
+			}
+		}
+	}
+});

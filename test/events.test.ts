@@ -242,7 +242,11 @@ test("events: appendEvent JSONL round-trip against an injected agentDir", async 
 			policy: "untagged",
 		});
 		await appendEvent(rec, dir);
+		const file = eventsLogPath(dir);
+		assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+		await fs.chmod(file, 0o644);
 		await appendEvent(rec, dir);
+		assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
 		const lines = (await fs.readFile(eventsLogPath(dir), "utf8"))
 			.trim()
 			.split("\n");

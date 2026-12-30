@@ -42,7 +42,7 @@
  * token-meter code would violate the cross-extension import ban (ADR-0088).
  */
 
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
@@ -492,9 +492,18 @@ export async function appendEvent(
 ): Promise<void> {
 	const file = eventsLogPath(agentDir);
 	await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
-	// 0600 on create (ADR-0163: failed rows carry provider error text); an
-	// existing file keeps its mode.
-	await fs.appendFile(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+	// Older ledgers may be readable by others. Restrict the same file we
+	// append to, before writing any provider error text.
+	const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	const ledger = await fs.open(file, flags, 0o600);
+	try {
+		const stat = await ledger.stat();
+		if (!stat.isFile() || stat.nlink !== 1) throw new Error("expected a private ledger file");
+		if ((stat.mode & 0o7777) !== 0o600) await ledger.chmod(0o600);
+		await ledger.appendFile(`${JSON.stringify(record)}\n`);
+	} finally {
+		await ledger.close();
+	}
 }
 
 // Exported for tests.

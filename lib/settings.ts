@@ -408,6 +408,8 @@ export async function loadSettings(opts: LoadOptions): Promise<CompactionOptimiz
 				typeRejected.push(k);
 				continue;
 			}
+			// A project can suppress telemetry, never undo a user opt-out.
+			if (k === "events.enabled" && value === true) continue;
 			if (wasClamped) clamped.push(k);
 			assignDotted(projectFiltered, k, value);
 		} else if (

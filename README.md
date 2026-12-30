@@ -503,7 +503,7 @@ arbitrary-file-write primitive. See
 | `archive.path`                       | yes (abs or `~`) | **rejected**  | `~/.pi/agent/extensions/compaction-optimizer/archive`    |
 | `archive.ephemeralBehavior`          | yes              | **rejected**  | `skip`                                                   |
 | `archive.redactPatterns`             | yes              | **rejected**  | `[]`                                                     |
-| `events.enabled`                     | yes              | yes           | `true` (metrics ledger, #838/ADR-0151)                   |
+| `events.enabled`                     | yes              | disable only  | `true` (metrics ledger, #838/ADR-0151)                   |
 
 Project-layer values for the rejected keys are dropped with a single
 `ctx.ui.notify` warning naming the rejected key. A follow-up
@@ -578,10 +578,10 @@ such by users and backup tooling.
 compaction attempts, whose `errorMessage` is the provider's error body
 (control characters replaced, capped at 512 chars; request ids, parameter
 names, and whatever else the provider echoes). `archive.redactPatterns` does
-not apply to it; `events.enabled: false` is the only switch, and #1151 tracks
-making that switch disable-only across settings layers. The file is created
-0600 and is never rotated by the extension — a sustained failure loop grows
-it; rotate it as you would any local log.
+not apply to it. Setting `events.enabled: false` at either layer disables
+logging. A project cannot undo a user opt-out. Each append enforces mode
+0600 on new and existing ledgers. Rotate the file as needed, especially
+during a sustained failure loop.
 
 This repository ships a `.gitignore` that excludes the `archive/` directory, so
 snapshots are **never committed** — including in the public distribution mirror.
