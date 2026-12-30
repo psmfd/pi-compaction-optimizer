@@ -4,8 +4,10 @@
 /**
  * compaction-optimizer — pi extension (PR1 + PR2)
  *
- * Registers `session_before_compact`, `session_compact`, and `session_shutdown`
- * handlers to:
+ * Registers `session_before_compact`, `session_compact`,
+ * `session_compact_failed`, and `session_shutdown` handlers (plus the
+ * when-policy signal handlers `turn_end`, `tool_execution_start/end`,
+ * `agent_start`, `agent_end`, and `agent_settled`) to:
  *   1. Prune `event.preparation.fileOps.read` in place (default `compact()`
  *      consumes the pruned set via `computeFileLists()`).
  *   2. Capture the pre-cut message payload to an in-memory snapshot map keyed
@@ -54,7 +56,9 @@ import { decideHybrid } from "./lib/hybrid.ts";
 import { decideDefer, decideProactive } from "./lib/timing.ts";
 import {
 	appendEvent,
+	buildFailedRecord,
 	buildEventRecord,
+	normalizeTrigger,
 	policyTag,
 	type PendingEvent,
 } from "./lib/events.ts";
@@ -80,12 +84,27 @@ const MODE_NOTIFY_SENT = new Set<string>();
 /**
  * Metrics ledger hand-off (#838, ADR-0151): `session_before_compact` stashes
  * the dispatch outcome here; `session_compact` completes and appends it. Keyed
- * by session id, same lifecycle as the snapshot map — a cancelled compaction
- * never commits, so its pending entry is simply overwritten by the next fire
- * (or dropped at shutdown). One slot per session: pi runs one compaction at a
- * time per session.
+ * by session id, same lifecycle as the snapshot map. One slot per session: pi
+ * runs one compaction at a time per session. A fire that stashed but never
+ * committed (pi aborted or failed the compaction after the hook) must not
+ * leak into the next commit's row, so the slot is cleared at the top of every
+ * `session_before_compact`, on `session_compact_failed`, and at shutdown
+ * (ADR-0161; in-run fires make the attempt-without-commit case common).
  */
 const PENDING_EVENTS = new Map<string, PendingEvent>();
+
+/**
+ * Sessions whose most recent `session_before_compact` was cancelled by THIS
+ * extension's when-policy (ADR-0163). pi reports every cancel as
+ * `session_compact_failed{aborted: true}`, and an earlier-registered
+ * extension's cancel looks identical from the failure event alone (the
+ * runner returns on the first cancel, so our hook never runs then). The flag
+ * is the only reliable way to tell our own deferral — already counted by
+ * `deferrals` — from a failure worth a ledger row. Set where the veto
+ * returns; consumed by the failure handler; cleared at hook entry and at
+ * shutdown so a missed failure event cannot suppress a later real row.
+ */
+const OWN_VETO = new Set<string>();
 
 function clearNotifyForSession(sessionId: string): void {
 	// Covers every notifyOnce key family for the session: `mode:<sid>:*`
@@ -220,9 +239,10 @@ function formatPathNotify(opts: {
  * session_before_compact handler (#783) so the decision wiring is
  * unit-testable without the fake-pi event bus. MUST run before the
  * file-tracker prune and snapshot capture: both are wasted work on a
- * deferred fire (pi re-checks after every agent_end while tokens keep
- * growing), and a cancelled compaction never commits, so nothing later in
- * the handler is needed.
+ * deferred fire (pi re-checks before the next assistant response of a
+ * continuing agent run, after the run ends, and before the next prompt —
+ * ADR-0161 contracts), and a cancelled compaction never commits, so nothing
+ * later in the handler is needed.
  *
  * The self-compact flag is consumed UNCONDITIONALLY as the first step —
  * a policy-triggered proactive compaction arrives as reason:"manual" with
@@ -543,6 +563,10 @@ export default async function (pi: Pi): Promise<void> {
 			}
 
 			const sessionId = sessionIdOf(ctx);
+			// A previous fire that never committed leaves a stale ledger slot;
+			// this fire owns the slot now (ADR-0161).
+			PENDING_EVENTS.delete(sessionId);
+			OWN_VETO.delete(sessionId);
 			const modelInfo = modelInfoOf(ctx);
 			const notifyOnceFn = (
 				key: string,
@@ -561,12 +585,23 @@ export default async function (pi: Pi): Promise<void> {
 				contextWindow: modelInfo.contextWindow,
 				notifyOnceFn,
 			});
-			if (veto) return veto;
+			if (veto) {
+				OWN_VETO.add(sessionId);
+				return veto;
+			}
 
 			// Metrics ledger (#838, ADR-0117): stamp dispatch start now — the
 			// committed record's latency spans from here through session_compact,
 			// so fall-through paths include pi's LLM summarizer run.
 			const eventT0 = performance.now();
+
+			// In-run labelling (ADR-0161): pi's trigger, whether the fire landed
+			// inside an agent run, and the deferrals the when-policy absorbed
+			// since the previous commit. Read here, once — session_compact
+			// resets the deferral counter before it builds the record.
+			const trigger = normalizeTrigger((event as { reason?: unknown })?.reason);
+			const inRun = phaseState.agentRunActive(sessionId);
+			const deferrals = phaseState.deferralCount(sessionId);
 
 			// 1. File-tracker pruning — mutate fileOps in place. Default compact()
 			//    consumes the pruned sets via computeFileLists(). Deterministic mode
@@ -620,6 +655,8 @@ export default async function (pi: Pi): Promise<void> {
 					tokensBefore,
 					previousSummary,
 					capturedAt: new Date().toISOString(),
+					...(trigger !== undefined ? { trigger } : {}),
+					inRun,
 				});
 			} catch (err) {
 				ctx?.ui?.notify?.(
@@ -645,6 +682,10 @@ export default async function (pi: Pi): Promise<void> {
 					provider: modelInfo.provider,
 					rates: modelInfo.rates,
 					t0: eventT0,
+					...(trigger !== undefined ? { trigger } : {}),
+					inRun,
+					isSplitTurn,
+					deferrals,
 					...p,
 				});
 			};
@@ -696,9 +737,15 @@ export default async function (pi: Pi): Promise<void> {
 					typeof committedSummary === "string" && committedSummary.length > 0
 						? estimateSummaryTokens(committedSummary)
 						: undefined;
+				// session_compact carries its own `reason`; it is authoritative for
+				// the committed compaction, the stashed value is the fallback.
+				const committedTrigger = normalizeTrigger(readEventProperty(event, "reason"));
 				await appendEvent(
 					buildEventRecord({
-						pending: pendingEvent,
+						pending:
+							committedTrigger !== undefined
+								? { ...pendingEvent, trigger: committedTrigger }
+								: pendingEvent,
 						committedSummaryTokens,
 						committedUsage,
 						now: performance.now(),
@@ -750,12 +797,71 @@ export default async function (pi: Pi): Promise<void> {
 		});
 	});
 
+	pi.on("session_compact_failed", async (event: Pi, ctx: Pi): Promise<void> => {
+		// pi aborted, failed, or (on a veto) cancelled the compaction: nothing
+		// will commit. Drop the stashed ledger slot and snapshot FIRST so the
+		// next commit cannot inherit them (ADR-0161), then record the attempt
+		// (ADR-0163) — unless it was this extension's own when-policy deferral,
+		// which the next committed row's `deferrals` already counts. The append
+		// is awaited inside its own try/catch: pi awaits this event before it
+		// rethrows the failure, so a floating rejection would escape the
+		// runner's per-handler catch, and a throw here must never reach pi.
+		let sessionId: string;
+		try {
+			sessionId = sessionIdOf(ctx);
+		} catch {
+			return;
+		}
+		const pendingEvent = PENDING_EVENTS.get(sessionId);
+		PENDING_EVENTS.delete(sessionId);
+		try {
+			snapshot.clear(sessionId);
+		} catch {
+			/* observational only */
+		}
+		const ownVeto = OWN_VETO.delete(sessionId);
+		if (ownVeto && pendingEvent === undefined) return;
+		try {
+			const settings = await loadSettings({
+				cwd: ctx.cwd,
+				notify: (m, t) => ctx?.ui?.notify?.(m, t),
+			});
+			if (!settings.events.enabled) return;
+			await appendEvent(
+				buildFailedRecord({
+					sessionId,
+					pending: pendingEvent,
+					event: (event ?? {}) as {
+						reason?: unknown;
+						aborted?: unknown;
+						willRetry?: unknown;
+						fromExtension?: unknown;
+						errorMessage?: unknown;
+					},
+					inRun: phaseState.agentRunActive(sessionId),
+					deferrals: phaseState.deferralCount(sessionId),
+					now: performance.now(),
+					ts: new Date().toISOString(),
+					policy: policyTag(),
+				}),
+			);
+		} catch (err) {
+			notifyOnce(
+				ctx,
+				`events:${sessionId}:append-failed`,
+				`compaction-optimizer: metrics ledger append failed (${(err as Error).message}); compaction unaffected.`,
+				"warning",
+			);
+		}
+	});
+
 	pi.on("session_shutdown", async (_event: Pi, ctx: Pi): Promise<void> => {
 		const sessionId = sessionIdOf(ctx);
 		snapshot.clear(sessionId);
 		clearNotifyForSession(sessionId);
 		phaseState.clearSession(sessionId);
 		PENDING_EVENTS.delete(sessionId);
+		OWN_VETO.delete(sessionId);
 		await cleanupEphemerals();
 	});
 
@@ -790,6 +896,26 @@ export default async function (pi: Pi): Promise<void> {
 		}
 	});
 
+	// Agent-run bracket (ADR-0161): a session_before_compact that fires between
+	// agent_start and agent_end is pi's in-run threshold compaction (pi awaits
+	// extension agent_end handlers before its post-run threshold check, so a
+	// post-run fire always sees the bracket closed).
+	pi.on("agent_start", async (_event: Pi, ctx: Pi): Promise<void> => {
+		try {
+			phaseState.agentRunStarted(sessionIdOf(ctx));
+		} catch {
+			/* observational only */
+		}
+	});
+
+	pi.on("agent_end", async (_event: Pi, ctx: Pi): Promise<void> => {
+		try {
+			phaseState.agentRunEnded(sessionIdOf(ctx));
+		} catch {
+			/* observational only */
+		}
+	});
+
 	pi.on("agent_settled", async (_event: Pi, ctx: Pi): Promise<void> => {
 		// Proactive phase-boundary compaction (#677, ADR-0109): pay the one
 		// unavoidable cold re-prefill at the cheapest moment — a settled
@@ -797,6 +923,10 @@ export default async function (pi: Pi): Promise<void> {
 		// anyway — instead of mid-phase at pi's threshold fire.
 		try {
 			const sessionId = sessionIdOf(ctx);
+			// Backstop for the agent-run bracket: pi emits agent_settled from
+			// the run's finally block, after the post-run threshold check, so
+			// clearing here can never mislabel a fire (ADR-0161).
+			phaseState.agentRunEnded(sessionId);
 			let settings: CompactionOptimizerSettings;
 			try {
 				// Deliberately no notify callback here: agent_settled fires once

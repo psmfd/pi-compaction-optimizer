@@ -18,6 +18,7 @@ import {
 	__internal,
 	appendEvent,
 	buildEventRecord,
+	buildFailedRecord,
 	eventsLogPath,
 	policyTag,
 	type CompactionEventRecord,
@@ -253,6 +254,62 @@ test("events: appendEvent JSONL round-trip against an injected agentDir", async 
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
+});
+
+test("events: buildFailedRecord — post-dispatch copies the slot, pre-dispatch does not; error text is scrubbed and capped", () => {
+	const post = buildFailedRecord({
+		sessionId: "sess-1",
+		pending: pending({ trigger: "threshold", inRun: true, deferrals: 2, isSplitTurn: false, rung: "full", reason: "tool-call-dense" }),
+		event: { reason: "bogus", aborted: false, willRetry: true, fromExtension: false, errorMessage: "line1\nline2" },
+		// Live readings are ignored post-dispatch: the slot's inRun/deferrals win.
+		inRun: false,
+		deferrals: 9,
+		now: 1_250,
+		ts: "t",
+		policy: "p",
+	});
+	assert.deepEqual(post, {
+		kind: "compaction_failed",
+		ts: "t",
+		sessionId: "sess-1",
+		policy: "p",
+		stage: "post-dispatch",
+		aborted: false,
+		willRetry: true,
+		fromExtension: false,
+		inRun: true,
+		deferrals: 2,
+		trigger: "threshold",
+		errorMessage: "line1?line2",
+		mode: "hybrid",
+		path: "fallthrough",
+		reason: "tool-call-dense",
+		rung: "full",
+		tokensBefore: 100_000,
+		latencyMs: 250,
+		model: "coding-workhorse",
+		provider: "omlx",
+		isSplitTurn: false,
+	});
+	const pre = buildFailedRecord({
+		sessionId: "sess-1",
+		event: { reason: "overflow", aborted: "yes", errorMessage: "e".repeat(600) },
+		inRun: false,
+		deferrals: 0,
+		now: 0,
+		ts: "t",
+		policy: "p",
+	});
+	assert.equal(pre.stage, "pre-dispatch");
+	assert.equal(pre.trigger, "overflow");
+	assert.equal(pre.aborted, false, "non-boolean aborted coerces to false");
+	assert.equal(pre.willRetry, false);
+	assert.equal(pre.fromExtension, false);
+	assert.equal(pre.errorMessage?.length, 512, "cap is inclusive of the marker");
+	assert.match(pre.errorMessage ?? "", /…$/);
+	assert.ok(!("path" in pre) && !("tokensBefore" in pre) && !("latencyMs" in pre));
+	// Round-trips through appendEvent like a committed row.
+	assert.equal((JSON.parse(JSON.stringify(pre)) as { kind: string }).kind, "compaction_failed");
 });
 
 // ---------------------------------------------------------------------------

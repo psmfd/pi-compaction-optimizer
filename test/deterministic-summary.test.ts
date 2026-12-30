@@ -8,7 +8,9 @@ import {
 	orphanAssistantTokens,
 	RUNG_ORDER,
 	toolCallCount,
+	type BuildInput,
 	type FileOperationsLike,
+	type Rung,
 } from "../lib/deterministic-summary.ts";
 
 // Minimal AgentMessage builders. Structural typing keeps us decoupled from
@@ -750,9 +752,16 @@ test("buildAtRung: rungs drop sections cumulatively and never grow output", () =
 });
 
 test("buildAtRung: stub degrades gracefully at 0 and 1 user turns", () => {
-	const base = { ...richInput(), messagesToSummarize: [] as never };
+	// No history turns and no split turn → the (none) placeholder.
+	const base = { ...richInput(), messagesToSummarize: [] as never, isSplitTurn: false };
 	const none = buildAtRung(base, "stub");
 	assert.match(none, /## User Turns \(verbatim\)[\s\S]*\(none\)/);
+	// No history turns but a split turn → the turn opener renders instead of
+	// (none) at every rung, including stub (ADR-0162).
+	const split = buildAtRung({ ...richInput(), messagesToSummarize: [] as never }, "stub");
+	assert.ok(!/\(none\)/.test(split), "placeholder must yield to the in-flight opener");
+	// richInput's synthetic opener is an assistant message: the role label stays.
+	assert.match(split, /1\. _\(turn in progress at the cut\)_ \*\*assistant\*\* — prefix-0/);
 	const one = buildAtRung(
 		{ ...richInput(), messagesToSummarize: [userMsg("only turn")] as never },
 		"stub",
@@ -764,7 +773,9 @@ test("buildAtRung: stub degrades gracefully at 0 and 1 user turns", () => {
 test("renderTurnPrefix: aggregate cap keeps last 12 messages with elision marker", () => {
 	const input = richInput(); // 20 prefix messages
 	const out = buildAtRung(input, "full");
-	assert.match(out, /8 earlier prefix messages elided/);
+	// 20 prefix messages, window = last 12 (indices 8-19); the opener (index 0)
+	// is lifted into User Turns, so 7 messages are genuinely elided here.
+	assert.match(out, /7 earlier prefix messages elided/);
 	assert.ok(!out.includes("**assistant** — prefix-7"), "message 8 (index 7) must be elided");
 	assert.match(out, /9\. \*\*assistant\*\* — prefix-8/);
 	assert.match(out, /20\. \*\*assistant\*\* — prefix-19/);
@@ -841,4 +852,124 @@ test("verdict extraction: 'Verdict' + long whitespace run without a verdict comp
 	const elapsed = Date.now() - started;
 	assert.ok(elapsed < 2_000, `verdict scan must be linear-time; took ${elapsed}ms`);
 	assert.ok(!/hostile.*(PASS|NEEDS_CHANGES)/.test(out), "no phantom verdict row from the attack string");
+});
+
+// -----------------------------------------------------------------------------
+// In-flight instruction retention for split turns (#1146, ADR-0162)
+// -----------------------------------------------------------------------------
+
+/** History of 15 user turns plus a split-turn prefix: a user opener followed by
+ *  tool traffic (pi's prefix holds exactly one turn-start message, at index 0). */
+function splitTurnInput(): BuildInput {
+	const messages: unknown[] = [];
+	for (let i = 1; i <= 15; i++) messages.push(userMsg(`turn-${i} ${"x".repeat(60)}`, i));
+	const prefix: unknown[] = [userMsg("current instruction " + "c".repeat(1500), 100)];
+	prefix.push(assistantToolCall("bash", { command: "ls" }, "tc-p1", 101));
+	prefix.push(toolResult("bash", "tc-p1", "ok", 102));
+	prefix.push(assistantText("ack-1", 103));
+	return {
+		messagesToSummarize: messages as never,
+		turnPrefixMessages: prefix as never,
+		isSplitTurn: true,
+		fileOps: emptyFileOps(),
+		tokensBefore: 1000,
+		generatedAt: "2026-09-09T00:00:00.000Z",
+		customInstructionsDropped: false,
+	};
+}
+
+test("in-flight turn: the opener renders under User Turns at every rung, marked, as the next ordinal", () => {
+	const input = splitTurnInput();
+	for (const rung of RUNG_ORDER) {
+		const out = buildAtRung(input, rung);
+		const userTurns = out.slice(0, out.indexOf("\n## ", 5));
+		assert.match(userTurns, /16\. _\(turn in progress at the cut\)_ current instruction c+/, `opener missing at ${rung}`);
+		assert.ok(!/\n17\. /.test(userTurns), `no further ordinal at ${rung}`);
+		// Turn #1 still survives, and the opener never appears twice.
+		assert.match(userTurns, /\n1\. turn-1 /, `turn #1 missing at ${rung}`);
+		assert.equal((out.match(/current instruction/g) ?? []).length, 1, `opener duplicated at ${rung}`);
+	}
+	// The Turn Prefix section keeps only the assistant/tool part, with the
+	// original ordinals (a gap where the opener was lifted out).
+	const full = buildAtRung(input, "full");
+	const prefixSection = full.slice(full.indexOf("## Turn Prefix (split turn)"), full.indexOf("## File Activity"));
+	assert.match(prefixSection, /## Turn Prefix \(split turn\)\n\n2\. \*\*assistant\*\* — /);
+	assert.match(prefixSection, /3\. \*\*toolResult\*\* — ok/);
+	assert.match(prefixSection, /4\. \*\*assistant\*\* — ack-1/);
+	assert.ok(!prefixSection.includes("**user**"), "the opener must not render in Turn Prefix");
+	assert.ok(!prefixSection.includes("elided"), "an in-window opener is lifted, not elided");
+	assert.match(full, /turn_prefix_messages: 4/);
+	// History keep/elide logic is unchanged by the appended in-flight turn.
+	const trimmed = buildAtRung(input, "trimmed-turns");
+	assert.match(trimmed, /5 earlier turns elided/);
+	assert.match(trimmed, /15\. turn-15 /);
+	const stub = buildAtRung(input, "stub");
+	assert.match(stub, /14\. turn-14 /);
+	assert.match(stub, /12 earlier turns elided/);
+});
+
+test("in-flight turn: body cap is min(level cap, 1000)", () => {
+	const input = splitTurnInput();
+	const line = (rung: Rung): string =>
+		buildAtRung(input, rung).split("\n").find((l) => l.startsWith("16. ")) ?? "";
+	// 1500-char body: 1000-char cap at full (999 chars + ellipsis), 500 at trimmed/stub.
+	assert.equal(line("full").length, "16. _(turn in progress at the cut)_ ".length + 1000);
+	assert.match(line("full"), /…$/);
+	assert.equal(line("trimmed-turns").length, "16. _(turn in progress at the cut)_ ".length + 500);
+	assert.equal(line("stub").length, "16. _(turn in progress at the cut)_ ".length + 500);
+});
+
+test("in-flight turn: a non-user opener (bashExecution) keeps its role label", () => {
+	const input = splitTurnInput();
+	input.turnPrefixMessages = [bashExec("make test", "all green"), assistantText("looking")] as never;
+	const stub = buildAtRung(input, "stub");
+	// The label keeps command output from reading as a user turn.
+	assert.match(stub, /16\. _\(turn in progress at the cut\)_ \*\*bashExecution\*\* — `make test`\nall green/);
+	assert.ok(!stub.includes("## Turn Prefix"), "stub drops the Turn Prefix section");
+	const full = buildAtRung(input, "full");
+	assert.match(full, /## Turn Prefix \(split turn\)\n\n2\. \*\*assistant\*\* — looking/);
+});
+
+test("in-flight turn: empty history with a split turn renders the opener, not (none)", () => {
+	const input = { ...splitTurnInput(), messagesToSummarize: [] as never };
+	for (const rung of RUNG_ORDER) {
+		const out = buildAtRung(input, rung);
+		assert.ok(!out.includes("## User Turns (verbatim)\n\n(none)"), `(none) must not render at ${rung}`);
+		assert.match(out, /## User Turns \(verbatim\)\n\n1\. _\(turn in progress at the cut\)_ current instruction/, rung);
+	}
+});
+
+test("in-flight turn: nothing renders for a non-split turn even with prefix messages supplied", () => {
+	const input = { ...splitTurnInput(), isSplitTurn: false };
+	const out = buildAtRung(input, "full");
+	assert.ok(!out.includes("turn in progress at the cut"));
+	assert.ok(!out.includes("## Turn Prefix"));
+	assert.match(out, /15\. turn-15 /);
+	assert.ok(!/\n16\. /.test(out));
+});
+
+test("in-flight turn: a prefix that is only the opener omits the Turn Prefix section", () => {
+	const input = splitTurnInput();
+	input.turnPrefixMessages = [userMsg("just the ask", 100)] as never;
+	const full = buildAtRung(input, "full");
+	assert.ok(!full.includes("## Turn Prefix"), "no assistant/tool prefix content → no section");
+	assert.match(full, /16\. _\(turn in progress at the cut\)_ just the ask/);
+	assert.match(full, /turn_prefix_messages: 1/);
+});
+
+test("in-flight turn: an out-of-window opener is lifted, and the elision count excludes it", () => {
+	const input = richInput(); // 20 assistant prefix messages; window = indices 8-19
+	const full = buildAtRung(input, "full");
+	assert.match(full, /_\(turn in progress at the cut\)_ \*\*assistant\*\* — prefix-0/);
+	assert.match(full, /7 earlier prefix messages elided/);
+	assert.equal((full.match(/prefix-0\b/g) ?? []).length, 1, "the opener renders exactly once");
+});
+
+test("in-flight turn: every rung stays byte-deterministic and monotonic non-growing", () => {
+	const input = splitTurnInput();
+	const outputs = RUNG_ORDER.map((r) => buildAtRung(input, r));
+	for (let i = 0; i < outputs.length; i++) {
+		assert.equal(outputs[i], buildAtRung(input, RUNG_ORDER[i]), `rung ${RUNG_ORDER[i]} must be byte-deterministic`);
+		if (i > 0) assert.ok(outputs[i].length <= outputs[i - 1].length, `rung ${RUNG_ORDER[i]} must not grow`);
+	}
 });

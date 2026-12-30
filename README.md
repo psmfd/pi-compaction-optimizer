@@ -26,10 +26,12 @@ Try it first without installing: `pi -e git:github.com/psmfd/pi-compaction-optim
 |--------------------------|-------------|-----------------------------------------------------------------------------------------------------|
 | `session_before_compact` | pre-commit  | When-policy veto (ADR-0109), then prune `preparation.fileOps.read` in place; capture pre-cut payload to memory; dispatch by `mode`. |
 | `session_compact`        | post-commit | Consume captured payload; write markdown archive under the configured root; record the compaction in phase-state and re-arm the deferral toasts. |
+| `session_compact_failed` | attempt hygiene + failed-attempt row | pi aborted, failed, or (on a veto) cancelled the compaction: drop the stashed ledger slot and snapshot so the next commit cannot inherit them (ADR-0161), then append a `kind: "compaction_failed"` ledger row unless the cancel was this extension's own when-policy deferral (ADR-0163). |
 | `session_shutdown`       | teardown    | Clear this session's snapshot, when-policy phase state, and notify de-dup keys; sweep all process-tracked ephemeral archive roots. |
 | `turn_end`               | when-policy signal | Advance the phase-state turn clock (see [Compaction timing](#compaction-timing--the-when-policy-adr-0109)). |
 | `tool_execution_start`/`end` | when-policy signal | Track in-flight `subagent` fan-outs in phase-state (filtered on `toolName === "subagent"`). |
-| `agent_settled`          | when-policy trigger | Proactive phase-boundary `ctx.compact()` when usage is past the proactive threshold at a fresh task-type boundary. |
+| `agent_start`/`agent_end` | when-policy signal | Open and close the agent-run bracket in phase-state; a `session_before_compact` inside it is pi's in-run threshold compaction (ADR-0161). |
+| `agent_settled`          | when-policy trigger | Close the agent-run bracket (backstop), then the proactive phase-boundary `ctx.compact()` when usage is past the proactive threshold at a fresh task-type boundary. |
 
 When `mode` selects deterministic-style summarization (either explicitly via
 `mode: "deterministic"`, or implicitly via `mode: "hybrid"` on a tool-call-
@@ -52,11 +54,17 @@ sequenceDiagram
     participant UI as ctx.ui.notify
 
     AR->>PS: publishTaskType(label)
+    Pi->>CO: agent_start
+    CO->>PS: agentRunStarted
     Pi->>CO: turn_end / tool_execution_start,end
     CO->>PS: noteTurnEnd / subagentStarted,Ended
+    Note over Pi,CO: in-run threshold check (pi ≥0.84.4) fires session_before_compact here, between turn_end and the next turn_start
+    Pi->>CO: agent_end
+    CO->>PS: agentRunEnded
+    Note over Pi,CO: post-run threshold check fires session_before_compact here
 
     Pi->>CO: agent_settled
-    CO->>PS: read phase snapshot
+    CO->>PS: agentRunEnded (backstop) / read phase snapshot
     opt fresh boundary, usage past proactive threshold
         CO->>PS: armSelfCompact
         CO->>UI: "phase-boundary compaction triggered"
@@ -64,7 +72,7 @@ sequenceDiagram
     end
 
     Pi->>CO: session_before_compact (reason, preparation)
-    CO->>PS: consumeSelfCompact / read phase snapshot
+    CO->>PS: consumeSelfCompact / read phase snapshot / agentRunActive
     alt when-policy defers (mid-phase threshold fire)
         CO-->>Pi: cancel
         CO->>UI: "deferred threshold compaction"
@@ -74,9 +82,11 @@ sequenceDiagram
         CO->>UI: path-taken notify
     end
 
-    Pi->>CO: session_compact
+    Pi->>CO: session_compact (reason, compactionEntry)
     CO->>PS: noteCompaction (re-arms defer toasts)
-    CO->>CO: writeArchive(snapshot)
+    CO->>CO: append ledger row (trigger, inRun, isSplitTurn, deferrals), writeArchive(snapshot)
+    Pi->>CO: session_compact_failed (aborted or failed after the hook)
+    CO->>CO: drop pending ledger slot + snapshot, append failed-attempt row (unless own veto)
 
     Pi->>CO: session_shutdown
     CO->>PS: clearSession
@@ -93,7 +103,7 @@ flowchart LR
     PS -- "phase snapshot" --> CO
 
     subgraph piapi["pi extension API (pinned; ADR-0109 contracts table)"]
-        HK["7 hooks incl. session_before_compact cancel contract"]
+        HK["10 hooks incl. session_before_compact cancel contract and the agent_start/agent_end bracket"]
         MD["ctx.model.provider / contextWindow"]
         CP["ctx.compact()"]
         CU["ctx.getContextUsage()"]
@@ -122,8 +132,9 @@ flowchart LR
         A2["ADR-0107 input gate"]
         A3["ADR-0108 shrink ladder"]
         A4["ADR-0109 when-policy"]
+        A5["ADR-0161 in-run compaction"]
     end
-    CO -.-> A1 & A2 & A3 & A4
+    CO -.-> A1 & A2 & A3 & A4 & A5
 ```
 
 ## Modes
@@ -172,8 +183,8 @@ Markdown sections rendered in order (at full fidelity — lower rungs drop
 sections per the ladder below):
 
 ```text
-## User Turns (verbatim)      — every user message, stable ordinal numbering, capped at 2000 chars/turn; turn #1 always preserved at every rung (it carries the original ask — the former ## Goal section was removed as its duplicate, ADR-0108)
-## Turn Prefix (split turn)   — present only when isSplitTurn=true; capped at 1000 chars/message and to the last 12 messages (earlier ones elided with a marker)
+## User Turns (verbatim)      — every user message, stable ordinal numbering, capped at 2000 chars/turn; turn #1 always preserved at every rung (it carries the original ask — the former ## Goal section was removed as its duplicate, ADR-0108); for a split turn, the turn opener (turnPrefixMessages[0]) follows as one more ordinal at every rung, marked `_(turn in progress at the cut)_`, capped at min(level cap, 1000 chars), with its `**role** —` label when the opener is not a user message (ADR-0162)
+## Turn Prefix (split turn)   — present only when isSplitTurn=true and the prefix holds more than the opener, which is lifted into User Turns (ADR-0162); capped at 1000 chars/message and to the last 12 messages (earlier ones elided with a marker that excludes the lifted opener; ordinals keep their original positions)
 ## File Activity              — Modified (written ∪ edited), Read (after pruning); both sorted
 ## Tool Activity Summary      — per-tool counts; bash includes last command (capped at 80 chars)
 ## Subagent Verdicts          — extracted from `subagent` toolResult; permissive-formatting `Verdict:` regex over a closed verdict vocabulary (PASS/PASS_WITH_WARNINGS/NEEDS_CHANGES/PRECONDITION_FAILURE), REPORT_FILE: captured when present
@@ -194,7 +205,7 @@ lower fidelity rungs — **cumulative**, first fit wins:
 | 2 | `no-file-activity` | `## File Activity` (the same lists survive in `CompactionEntry.details` — see #775) |
 | 3 | `no-tools` | `## Tool Activity Summary` |
 | 4 | `no-verdict-brief` | verdict table → `\| Agent \| Verdict \| Ref \|` (REPORT_FILE or `—`) |
-| 5 | `no-prefix` | `## Turn Prefix (split turn)` |
+| 5 | `no-prefix` | `## Turn Prefix (split turn)` — the in-flight turn stays in `## User Turns` (ADR-0162) |
 | 6 | `no-carried-forward` | `## Carried-Forward Context` |
 | 7 | `trimmed-turns` | User Turns → turn #1 + last 9 at 500 chars each |
 | 8 | `stub` | User Turns → turn #1 + last 2; verdict table → `\| Agent \| Verdict \|`; instructions footer dropped |
@@ -250,6 +261,18 @@ owns the *when* alongside the existing *how*:
   The deferral band is `reserveTokens − (1 − ceiling) × window` — ~3.3K
   tokens on the 131K workhorse; it vanishes at ≥164K windows, which is why
   the policy is provider-scoped.
+- **Re-check cadence (ADR-0161)** — pinned pi checks the threshold at three
+  points: before a new prompt, between a completed tool batch and the next
+  assistant response of a continuing agent run, and after the run ends. A
+  deferred fire is therefore re-checked at the next continuing tool batch,
+  so the ~3.3K band spans roughly one to three tool batches rather than
+  turns, and `maxDeferrals` can be consumed inside one run; the ceiling is
+  the primary stop. In-run fires are always `reason: "threshold"`, so the
+  overflow guardrail is unaffected. On the normal path a `subagent` is not
+  in flight at any check (its `tool_execution_end` precedes `turn_end`), so
+  the in-run deferral reason is mid-phase; the fan-out reason needs a leaked
+  in-flight id (a tool executor that threw before its end event), which
+  persists for the session and can surface at any later check.
 - **Proactive trigger** — on `agent_settled` at a fresh task-type boundary
   (no fan-out in flight, boundary not yet compacted) with usage ≥
   `proactiveAtFraction × window`, the extension arms a session-scoped
@@ -260,10 +283,15 @@ owns the *when* alongside the existing *how*:
 
 Phase signals come from `shared/phase-state.ts` (in-memory, session-keyed):
 auto-router publishes its task-type label; this extension wires
-`turn_end` and the generic `tool_execution_start/end` events (filtered on
-`toolName === "subagent"`). A vetoed fire short-circuits **before** the
-file-tracker prune and snapshot capture (no wasted work, no archive — a
-cancelled compaction never commits).
+`turn_end`, the generic `tool_execution_start/end` events (filtered on
+`toolName === "subagent"`), and the `agent_start`/`agent_end` bracket
+(closed again on `agent_settled` as a backstop). A `session_before_compact`
+that arrives with the bracket open is an in-run fire; pi awaits extension
+`agent_end` handlers before its post-run check, so a post-run fire always
+sees it closed (ADR-0161 contracts). A vetoed fire short-circuits **before**
+the file-tracker prune and snapshot capture (no wasted work, no archive — a
+cancelled compaction never commits; pi reports it as
+`session_compact_failed{aborted: true}`).
 
 The full decision tree a compaction fire traverses — when-policy veto,
 mode dispatch, hybrid gates, shrink ladder, and per-mode terminals:
@@ -320,7 +348,8 @@ grepping the session JSONL (#242). Mode-dispatch notifies are one
 | `hybrid` → ladder exhausted | `compaction-optimizer: shrink ladder exhausted at stub rung, falling through to pi LLM summarizer (mode=hybrid, N msgs, K tokens)` |
 | `deterministic` → stub over budget | warning: `compaction-optimizer: stub-rung summary still exceeds hybrid.maxOutputTokens in deterministic mode; emitting anyway — no LLM fallback available in this mode.` |
 | `llm-only-with-dump` | `compaction-optimizer: deferred to pi LLM summarizer (mode=llm-only-with-dump); archive will capture raw payload` |
-| when-policy deferral (ADR-0109) | `compaction-optimizer: deferred threshold compaction — <subagent fan-out in flight \| mid-phase> (deferral N this episode; compacts by X% of window regardless).` — once per episode, re-armed after a committed compaction |
+| when-policy deferral (ADR-0109) | `compaction-optimizer: deferred threshold compaction — <subagent fan-out in flight \| mid-phase> (deferral N this episode; compacts by X% of window regardless).` — once per episode, re-armed after a committed compaction; with in-run compaction an episode can span several tool batches of one run (ADR-0161) |
+| archive skipped on abort (ADR-0161) | warning: `compaction-optimizer: archive skipped for this checkpoint — the agent run was aborted before the archive could be written` — reachable since in-run commits run under the live run signal |
 | when-policy ceiling | `compaction-optimizer: deferral ceiling reached — compacting now regardless of phase state.` |
 | when-policy proactive | `compaction-optimizer: phase-boundary compaction triggered (task-type transition, usage past proactive threshold).` |
 
@@ -355,15 +384,51 @@ The edge-case `warning`-level notifies:
 
 ## Metrics ledger (#838, ADR-0151)
 
-One JSONL record per **committed** compaction is appended to
-`~/.pi/agent/extensions/compaction-optimizer/events.jsonl` (extension-owned,
-append-only, gitignored — the cache-meter `turns.jsonl` placement).
+One JSONL record per **committed** compaction — plus, since ADR-0163, one
+`kind: "compaction_failed"` record per failed or aborted attempt (below) — is
+appended to `~/.pi/agent/extensions/compaction-optimizer/events.jsonl`
+(extension-owned, append-only, gitignored — the cache-meter `turns.jsonl`
+placement).
 `session_before_compact` stashes the dispatch outcome (path, rung,
 fall-through reason, `tokensBefore`, active-model rates, a start stamp);
-`session_compact` completes and appends it — so cancelled/deferred compactions
-never log, and `latencyMs` spans the real pause including pi's LLM summarizer
+`session_compact` completes and appends it — so deferred compactions never log
+as compactions, and `latencyMs` spans the real pause including pi's LLM summarizer
 run on fall-through paths. Observational only: the emitter never influences
 dispatch, and an append failure degrades to a one-shot notify.
+
+Since ADR-0161 each row also carries, when known: `trigger` (pi's
+`manual` | `threshold` | `overflow`, taken from `session_compact.reason`;
+distinct from `reason`, which is the extension's own dispatch reason),
+`inRun` (the fire landed between `agent_start` and `agent_end` of one agent
+loop — pi's in-run threshold compaction), `isSplitTurn`
+(`preparation.isSplitTurn`), and `deferrals` (threshold fires the when-policy
+deferred since the previous committed compaction, whatever finally
+committed). `compaction-metrics.sh` prints `trigger=<t>` and `in-run` on the
+table line and rejects only wrongly typed values, never unrecognized trigger
+labels. A stashed slot whose compaction never committed is dropped on
+`session_compact_failed` and at the next fire, so a later row never inherits
+it.
+
+**Failed attempts (ADR-0163).** `session_compact_failed` appends a row with
+`kind: "compaction_failed"`; committed rows never carry `kind`, so a reader
+treats an absent `kind` as a committed compaction. The row carries the
+event's `trigger`, `aborted`, `willRetry`, `fromExtension`, and
+`errorMessage` (control characters replaced, capped at 512 chars), plus
+`inRun`, `deferrals`, and `stage`: `post-dispatch` when this extension's
+hook reached dispatch — then `mode`, `path`, `reason`, `rung`,
+`tokensBefore`, `latencyMs` (dispatch start to the failure), `model`,
+`provider`, and `isSplitTurn` come from the stashed slot — or `pre-dispatch`
+when pi fired the failure with no hook run for that attempt (overflow
+recovery already exhausted) or an earlier extension cancelled first. This
+extension's own when-policy deferral writes no row: pi reports that cancel as
+`session_compact_failed{aborted: true}` too, so the veto sets a per-session
+flag the failure handler consumes, and the next committed row's `deferrals`
+counts the deferral. `events.enabled: false` suppresses failed rows as well
+(`inRun` and `deferrals` on a post-dispatch row are the slot's dispatch-time
+readings, the same basis as a committed row).
+Failed rows carry no cost basis and no cost, and enter no rollup total. A
+copy of `compaction-metrics.sh` older than ADR-0163 counts them as
+`invalid-record`.
 
 Each record carries an explicit **cost basis**. ADR-0151 supersedes
 ADR-0117's original derived-first precedence after #840 landed in pi:
@@ -371,18 +436,25 @@ ADR-0117's original derived-first precedence after #840 landed in pi:
 | Basis      | Meaning |
 |------------|---------|
 | `zero`     | Deterministic builder — no model call. `counterfactualDefaultCostUSD` prices what pi's default summarizer *would* have cost (`tokensBefore` × input rate + this compaction's own summary size as the output proxy). |
-| `reported` | The committed `CompactionEntry.usage` supplied provider token/cache counts and a finite pi-calculated total. This is the normal built-in summarizer path in pinned pi `v0.84.2-psmfd.1`; a future #839 custom summarizer can use the same basis by returning its usage. |
+| `reported` | The committed `CompactionEntry.usage` supplied provider token/cache counts and a finite pi-calculated total. This is the normal built-in summarizer path in pinned pi `v0.85.1-psmfd.1` (first verified on `v0.84.2-psmfd.1`, see `notes/pi-runtime-behavioural-reverification.md`); a future #839 custom summarizer can use the same basis by returning its usage. |
 | `derived`  | Backward-compatible fallback when committed usage is absent or lacks a finite total. Cost is reconstructed from `tokensBefore` × input rate + the committed summary's estimated tokens × output rate. It is an upper bound, not provider-reported usage. |
 
-`reported` records include a `usage` object with input, output, cache-read,
+Failed-attempt rows have no basis and no `costUSD`. `reported` records include
+a `usage` object with input, output, cache-read,
 cache-write, total-token, and optional provider-specific components. Their
 dollar value uses pi's registered model rates; it is not a billing-statement
 reconciliation. Historical `derived` rows remain unchanged and can coexist
 with all three bases in the append-only ledger.
 
 Report with [`scripts/compaction-metrics.sh`](https://github.com/psmfd/pi-config/blob/main/scripts/compaction-metrics.sh):
-the per-compaction table plus per-path rollups, or `--by-policy` for a
-`TOKEN_METER_POLICY_TAG` × path A/B cross-tab. Every rollup partitions
+the per-event table (committed rows as `INFO … path=… basis=…`, failed
+attempts as `INFO … failed stage=… …` with `aborted`, `will-retry`, and
+`from-extension` flags and the error text quoted through
+`tojson` and capped at 200 chars; `--tail` counts rows of either kind in
+ledger order) plus per-path rollups, or `--by-policy` for a
+`TOKEN_METER_POLICY_TAG` × path A/B cross-tab. Failed attempts are excluded
+from every count, average, and money figure and appear as `failed=N` on the
+TOTAL line plus one `failed-attempts: <policy>=N …` line. Every rollup partitions
 provider-reported `spent` from the `derived-upper-bound`; only valid zero-basis
 counterfactuals contribute to `default-would-cost`. Missing/invalid costs,
 unknown bases, inconsistent counterfactuals, malformed records, and a partial
@@ -480,7 +552,8 @@ Plain markdown, written atomically. Each file:
 
 Each archive contains, at minimum:
 
-- Session id, capture timestamp, `firstKeptEntryId`, `tokensBefore`, `isSplitTurn`.
+- Session id, capture timestamp, `firstKeptEntryId`, `tokensBefore`, `isSplitTurn`,
+  and (ADR-0161) `in_run` always plus `trigger` when pi's reason was recognized.
 - The previous compaction summary (if any).
 - The full pre-cut `messagesToSummarize` payload (JSON-fenced per message).
 - The `turnPrefixMessages` payload when the cut was mid-turn.
@@ -499,6 +572,16 @@ output, etc.), `web_fetch` bodies, and any secret material the session touched.
 No redaction is performed by default. Archive files are at least as sensitive
 as the live session JSONL files at `~/.pi/sessions/`, and MUST be treated as
 such by users and backup tooling.
+
+**The metrics ledger holds provider error text.** Since ADR-0163
+`~/.pi/agent/extensions/compaction-optimizer/events.jsonl` also records failed
+compaction attempts, whose `errorMessage` is the provider's error body
+(control characters replaced, capped at 512 chars; request ids, parameter
+names, and whatever else the provider echoes). `archive.redactPatterns` does
+not apply to it; `events.enabled: false` is the only switch, and #1151 tracks
+making that switch disable-only across settings layers. The file is created
+0600 and is never rotated by the extension — a sustained failure loop grows
+it; rotate it as you would any local log.
 
 This repository ships a `.gitignore` that excludes the `archive/` directory, so
 snapshots are **never committed** — including in the public distribution mirror.
@@ -571,6 +654,7 @@ presence does not affect operation if the extension is later re-enabled.
 - [ADR-0107](https://github.com/psmfd/pi-config/blob/main/adrs/0107-compaction-hybrid-relative-token-gate.md) — context-window-relative token gate + measured hybrid defaults (#244)
 - [ADR-0108](https://github.com/psmfd/pi-config/blob/main/adrs/0108-compaction-output-shrink-ladder.md) — output-side token budget + deterministic shrink ladder (#254; #775 follow-up)
 - [ADR-0109](https://github.com/psmfd/pi-config/blob/main/adrs/0109-compaction-when-policy.md) — prefix-cache-aware when-policy + `shared/phase-state.ts` (#677)
+- [ADR-0161](https://github.com/psmfd/pi-config/blob/main/adrs/0161-compaction-in-run-threshold-adoption.md) — in-run threshold compaction on pi v0.85.1-psmfd.1: re-check cadence, agent-run bracket, ledger/archive labels (#1110)
 - #208 — PR1 tracking issue + acceptance criteria
 - #216 — PR2 (deterministic + hybrid + default flip)
 - #226 — constrained-relative project-layer `archive.path` (follow-up)

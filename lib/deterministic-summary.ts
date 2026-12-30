@@ -132,6 +132,8 @@ const TRIMMED_USER_TURN_MAX_CHARS = 500;
 const TRIMMED_USER_TURNS_KEEP = 10;
 /** stub rung: first turn + last N turns. */
 const STUB_USER_TURNS_KEEP_LAST = 2;
+/** Marker prefixed to the in-flight turn's line (ADR-0162); same italic form as the elision markers. */
+const IN_FLIGHT_TURN_MARKER = "_(turn in progress at the cut)_";
 
 /**
  * Deterministic marker appended when `previousSummary` is truncated. Byte-
@@ -445,6 +447,23 @@ export function toolCallCount(messages: AgentMessage[]): number {
 const USER_TURN_MAX_CHARS = 2000;
 
 /**
+ * The in-flight turn of a split cut (ADR-0162): `turnPrefixMessages[0]`, the
+ * message that opened the turn pi cut inside. pi's cut point is the highest
+ * turn-start entry at or before the cut (`findTurnStartIndex`), so a prefix
+ * holds exactly one turn-start message (roles user, bashExecution, custom,
+ * branchSummary, compactionSummary) and every later message is assistant or
+ * toolResult; a mid-run steering message opens a new turn. Undefined unless
+ * `isSplitTurn` and the prefix is non-empty.
+ */
+function inFlightTurnOf(
+	input: Pick<BuildInput, "turnPrefixMessages" | "isSplitTurn">,
+): { role: string; text: string } | undefined {
+	if (!input.isSplitTurn || input.turnPrefixMessages.length === 0) return undefined;
+	const msg = input.turnPrefixMessages[0];
+	return { role: (msg as { role: string }).role, text: textOf(msg).trim() };
+}
+
+/**
  * Render the User Turns section at one of three fidelity levels (ADR-0108).
  *
  * - `all` — every turn, USER_TURN_MAX_CHARS per turn (original behavior).
@@ -457,18 +476,28 @@ const USER_TURN_MAX_CHARS = 2000;
  *
  * Elided ranges render a deterministic marker with the elided count.
  * Degrades gracefully at 0/1 available turns (no padding, no error).
+ *
+ * Split turns (ADR-0162): after the history turns, the in-flight turn — the
+ * message that opened the turn pi cut inside — renders as one more ordinal at
+ * EVERY level, marked with IN_FLIGHT_TURN_MARKER and capped at
+ * min(level cap, TURN_PREFIX_MSG_MAX_CHARS); a non-user opener keeps its
+ * `**role** —` label so command output or model-authored text never reads as
+ * a user turn. That message precedes pi's cut and is discarded from context,
+ * so this section is the only place the instruction the run is still
+ * executing survives once the ladder drops `## Turn Prefix` at `no-prefix`.
  */
 function renderUserTurns(
-	messages: AgentMessage[],
+	input: Pick<BuildInput, "messagesToSummarize" | "turnPrefixMessages" | "isSplitTurn">,
 	level: "all" | "trimmed" | "stub",
 ): string[] {
 	const lines: string[] = ["## User Turns (verbatim)", ""];
 	const turns: string[] = [];
-	for (const msg of messages) {
+	for (const msg of input.messagesToSummarize) {
 		if ((msg as { role: string }).role !== "user") continue;
 		turns.push(textOf(msg).trim());
 	}
-	if (turns.length === 0) {
+	const inFlight = inFlightTurnOf(input);
+	if (turns.length === 0 && inFlight === undefined) {
 		lines.push("(none)");
 		lines.push("");
 		return lines;
@@ -494,6 +523,16 @@ function renderUserTurns(
 		}
 		const body = truncate(turns[i], maxChars);
 		lines.push(`${ord}. ${body.length > 0 ? body : "(empty user message)"}`);
+	}
+	// The in-flight turn: one more ordinal, present at every level. A
+	// non-user opener (bashExecution, custom, branchSummary,
+	// compactionSummary) keeps its role label, as in Turn Prefix: command
+	// output or model-authored text must not read as a user turn.
+	if (inFlight !== undefined) {
+		const body = truncate(inFlight.text, Math.min(maxChars, TURN_PREFIX_MSG_MAX_CHARS));
+		const label = inFlight.role === "user" ? "" : `**${inFlight.role}** — `;
+		const empty = inFlight.role === "user" ? "(empty user message)" : "(empty)";
+		lines.push(`${turns.length + 1}. ${IN_FLIGHT_TURN_MARKER} ${label}${body.length > 0 ? body : empty}`);
 	}
 	lines.push("");
 	return lines;
@@ -594,20 +633,27 @@ function renderSubagentVerdicts(
 
 function renderTurnPrefix(messages: AgentMessage[]): string[] {
 	if (messages.length === 0) return [];
-	const lines: string[] = ["## Turn Prefix (split turn)", ""];
 	// Aggregate bound (ADR-0108): only the last TURN_PREFIX_MAX_MESSAGES
 	// prefix messages render; the per-message char cap alone left this
-	// section unbounded in message count.
+	// section unbounded in message count. The opener (index 0) is lifted into
+	// User Turns (ADR-0162), so it is skipped here and not counted as elided;
+	// ordinals index the original prefix array so `turn_prefix_messages`
+	// stays consistent.
 	const start = Math.max(messages.length - TURN_PREFIX_MAX_MESSAGES, 0);
-	if (start > 0) {
-		lines.push(`_(… ${start} earlier prefix message${start === 1 ? "" : "s"} elided …)_`);
-	}
-	for (let i = start; i < messages.length; i++) {
+	const body: string[] = [];
+	for (let i = Math.max(start, 1); i < messages.length; i++) {
 		const msg = messages[i];
 		const role = (msg as { role: string }).role;
-		const body = truncate(textOf(msg).trim(), TURN_PREFIX_MSG_MAX_CHARS);
-		lines.push(`${i + 1}. **${role}** — ${body.length > 0 ? body : "(empty)"}`);
+		const text = truncate(textOf(msg).trim(), TURN_PREFIX_MSG_MAX_CHARS);
+		body.push(`${i + 1}. **${role}** — ${text.length > 0 ? text : "(empty)"}`);
 	}
+	if (body.length === 0) return [];
+	const lines: string[] = ["## Turn Prefix (split turn)", ""];
+	const elided = Math.max(start - 1, 0);
+	if (elided > 0) {
+		lines.push(`_(… ${elided} earlier prefix message${elided === 1 ? "" : "s"} elided …)_`);
+	}
+	lines.push(...body);
 	lines.push("");
 	return lines;
 }
@@ -646,7 +692,7 @@ export function buildAtRung(input: BuildInput, rung: Rung): string {
 	const cfg = rungConfig(rung);
 	const lines: string[] = [];
 
-	lines.push(...renderUserTurns(input.messagesToSummarize, cfg.userTurnLevel));
+	lines.push(...renderUserTurns(input, cfg.userTurnLevel));
 	if (cfg.turnPrefix && input.isSplitTurn) {
 		lines.push(...renderTurnPrefix(input.turnPrefixMessages));
 	}

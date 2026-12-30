@@ -10,7 +10,9 @@
  * Producers:
  *   - auto-router publishes its per-turn task-type label (`publishTaskType`).
  *   - compaction-optimizer wires the generic tool-execution lifecycle for
- *     `subagent` in-flight tracking and `turn_end` for the turn counter.
+ *     `subagent` in-flight tracking, `turn_end` for the turn counter, and
+ *     `agent_start`/`agent_end` (with `agent_settled` as the backstop) for
+ *     the agent-run bracket that labels in-run compactions (ADR-0161).
  * Consumers:
  *   - compaction-optimizer's when-policy (defer / proactive trigger).
  *   - future: the #772 unified optimization-layer state is expected to build
@@ -37,6 +39,12 @@ interface SessionPhaseState {
 	deferrals: number;
 	/** Self-flag: the next `reason:"manual"` compaction is policy-triggered. */
 	pendingSelfCompact: boolean;
+	/**
+	 * True between `agent_start` and `agent_end` of one low-level agent loop.
+	 * A boolean, not a depth counter: pi refuses a nested run before it emits
+	 * `agent_start` (ADR-0161 contracts).
+	 */
+	agentRunActive: boolean;
 }
 
 const sessions = new Map<string, SessionPhaseState>();
@@ -44,7 +52,13 @@ const sessions = new Map<string, SessionPhaseState>();
 function stateOf(sessionId: string): SessionPhaseState {
 	let s = sessions.get(sessionId);
 	if (!s) {
-		s = { turnIndex: 0, inFlightSubagent: new Set(), deferrals: 0, pendingSelfCompact: false };
+		s = {
+			turnIndex: 0,
+			inFlightSubagent: new Set(),
+			deferrals: 0,
+			pendingSelfCompact: false,
+			agentRunActive: false,
+		};
 		sessions.set(sessionId, s);
 	}
 	return s;
@@ -136,6 +150,30 @@ export function disarmSelfCompact(sessionId: string): void {
 	if (s) s.pendingSelfCompact = false;
 }
 
+/** Record `agent_start`: a low-level agent loop is now running. */
+export function agentRunStarted(sessionId: string): void {
+	stateOf(sessionId).agentRunActive = true;
+}
+
+/**
+ * Record `agent_end` (or the `agent_settled` backstop). Non-creating on
+ * purpose: an event that arrives after `clearSession` must not resurrect
+ * the session record in this process-lifetime store.
+ */
+export function agentRunEnded(sessionId: string): void {
+	const s = sessions.get(sessionId);
+	if (s) s.agentRunActive = false;
+}
+
+/**
+ * True while one low-level agent loop is running. A `session_before_compact`
+ * that fires while this is true is pi's in-run threshold compaction
+ * (ADR-0161); an unknown session reads as not in a run.
+ */
+export function agentRunActive(sessionId: string): boolean {
+	return sessions.get(sessionId)?.agentRunActive ?? false;
+}
+
 /** Drop all state for a session (shutdown). */
 export function clearSession(sessionId: string): void {
 	sessions.delete(sessionId);
@@ -144,4 +182,9 @@ export function clearSession(sessionId: string): void {
 /** Test-only: reset the whole store. */
 export function __clearAll(): void {
 	sessions.clear();
+}
+
+/** Test-only: number of session records held (non-resurrection evidence). */
+export function __sessionCount(): number {
+	return sessions.size;
 }

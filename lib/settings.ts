@@ -98,9 +98,12 @@ export interface TimingSettings {
 }
 
 /**
- * Per-compaction metrics ledger (#838, ADR-0117): one JSONL record per
- * committed compaction to `events.jsonl`. Observational only — the emitter
- * never influences dispatch and never blocks a compaction on write failure.
+ * Per-compaction metrics ledger (#838, ADR-0151): one JSONL record per
+ * committed compaction to `events.jsonl`, plus one `kind: "compaction_failed"`
+ * record per failed or aborted attempt (ADR-0163). Observational only — the
+ * emitter never influences dispatch and never blocks a compaction on write
+ * failure. The switch is project-layer overridable; #1151 tracks making it
+ * disable-only now that failed rows persist provider-controlled error text.
  */
 export interface EventsSettings {
 	/** Master switch for the events.jsonl emitter. Default true. */

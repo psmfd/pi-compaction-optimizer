@@ -15,6 +15,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { CompactionTrigger } from "./events.ts";
 
 export interface MessageSnapshot {
 	/** Messages that will be summarized and discarded. */
@@ -31,6 +32,10 @@ export interface MessageSnapshot {
 	previousSummary?: string;
 	/** Wallclock at capture, ISO-8601 UTC. */
 	capturedAt: string;
+	/** pi's trigger, already coerced to the closed vocabulary (ADR-0161). */
+	trigger?: CompactionTrigger;
+	/** True when the fire landed inside an agent run (ADR-0161). */
+	inRun?: boolean;
 }
 
 const store = new Map<string, MessageSnapshot>();

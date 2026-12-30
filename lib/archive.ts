@@ -134,6 +134,14 @@ export async function writeArchive(ctx: WriteContext): Promise<WriteResult> {
 			return { status: "skipped", reason: "archive.enabled=false" };
 		}
 		if (ctx.signal?.aborted) {
+			// Reachable since in-run compaction (ADR-0161): ctx.signal is the
+			// live agent-run signal, so an abort right after an in-run commit
+			// lands here. Say so — in llm-only-with-dump the archive is the
+			// primary record of the discarded turns.
+			ctx.notify?.(
+				"compaction-optimizer: archive skipped for this checkpoint — the agent run was aborted before the archive could be written",
+				"warning",
+			);
 			return { status: "skipped", reason: "aborted" };
 		}
 
@@ -414,6 +422,8 @@ function renderArchive(ctx: WriteContext): string {
 	lines.push(`- first_kept_entry_id: ${snapshot.firstKeptEntryId}`);
 	lines.push(`- tokens_before: ${snapshot.tokensBefore}`);
 	lines.push(`- is_split_turn: ${snapshot.isSplitTurn}`);
+	if (snapshot.trigger !== undefined) lines.push(`- trigger: ${snapshot.trigger}`);
+	if (snapshot.inRun !== undefined) lines.push(`- in_run: ${snapshot.inRun}`);
 	lines.push(`- messages_summarized: ${snapshot.messagesToSummarize.length}`);
 	lines.push(`- turn_prefix_messages: ${snapshot.turnPrefixMessages.length}`);
 	if (snapshot.previousSummary) {

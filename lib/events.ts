@@ -5,16 +5,32 @@
  * `~/.pi/agent/extensions/compaction-optimizer/events.jsonl` (the per-extension
  * subtree, same placement rationale as cache-meter's turns.jsonl). The emit
  * site is the `session_compact` handler: `session_before_compact` stashes a
- * pending record (path, reason, rung, tokensBefore, active-model rates, t0),
- * and the commit completes it — so cancelled/deferred compactions never log,
- * and `latencyMs` spans the real compaction pause including pi's LLM
- * summarizer run on fall-through paths.
+ * pending record (path, reason, rung, tokensBefore, active-model rates, t0,
+ * and since ADR-0161 the pi trigger, the in-run flag, the split-turn flag,
+ * and the deferrals absorbed since the previous commit), and the commit
+ * completes it — so cancelled/deferred compactions never log, and
+ * `latencyMs` spans the real compaction pause including pi's LLM summarizer
+ * run on fall-through paths. On pinned pi v0.85.1-psmfd.1 a threshold
+ * compaction can fire inside an agent run (between a completed tool batch
+ * and the next assistant response); `inRun` separates those rows from
+ * boundary fires so a measurement can compare them.
+ *
+ * Failed attempts (ADR-0163): a compaction that pi aborts or fails after
+ * `session_before_compact` ran — or the overflow-recovery-exhausted case,
+ * which fires with no `session_before_compact` at all — appends a
+ * `kind: "compaction_failed"` row from the `session_compact_failed` handler.
+ * Committed rows never carry `kind`; a reader treats an absent `kind` as a
+ * committed compaction. This extension's own when-policy deferral (its
+ * `{cancel: true}`) writes no row — `deferrals` on the next committed row
+ * already counts it. Failed rows carry no cost basis and enter no rollup
+ * total.
  *
  * Cost bases (ADR-0151; supersedes ADR-0117):
  *   - "zero"     — deterministic builder: no model call.
  *   - "reported" — the committed CompactionEntry carries provider-reported
  *     usage and pi's usage-based cost. This is the normal built-in summarizer
- *     path in pinned pi v0.84.2-psmfd.1 (#840).
+ *     path in pinned pi v0.85.1-psmfd.1, first verified on v0.84.2-psmfd.1
+ *     (#840; notes/pi-runtime-behavioural-reverification.md).
  *   - "derived"  — backward-compatible fallback when committed usage is absent
  *     or lacks a finite total cost. Reconstructed from tokensBefore and the
  *     estimated summary size; an upper bound, not provider-reported usage.
@@ -43,6 +59,20 @@ export type CompactionPath =
 
 export type CostBasis = "zero" | "derived" | "reported";
 
+/** pi's `event.reason` on `session_before_compact` / `session_compact`. */
+export type CompactionTrigger = "manual" | "threshold" | "overflow";
+
+/**
+ * Coerce an untrusted `event.reason` into the closed trigger vocabulary.
+ * Unknown values yield undefined so the ledger omits the field rather than
+ * recording a string pi never documented.
+ */
+export function normalizeTrigger(value: unknown): CompactionTrigger | undefined {
+	return value === "manual" || value === "threshold" || value === "overflow"
+		? value
+		: undefined;
+}
+
 /** Per-MTok rates for the active model, when known. */
 export interface ModelRates {
 	inputPerMTok: number;
@@ -62,6 +92,14 @@ export interface PendingEvent {
 	rates?: ModelRates;
 	/** performance.now() at dispatch time — latency spans through the commit. */
 	t0: number;
+	/** pi's trigger for this compaction (ADR-0161). */
+	trigger?: CompactionTrigger;
+	/** Fired between `agent_start` and `agent_end` of one agent loop (ADR-0161). */
+	inRun?: boolean;
+	/** `preparation.isSplitTurn` — the cut landed inside a turn. */
+	isSplitTurn?: boolean;
+	/** Threshold fires the when-policy deferred since the previous commit. */
+	deferrals?: number;
 	/** Deterministic path only: rendered summary size, known pre-commit. */
 	summaryTokens?: number;
 	/** Hybrid dispatch metrics (decideHybrid), when mode=hybrid. */
@@ -91,6 +129,21 @@ export interface CompactionEventRecord {
 	latencyMs: number;
 	model?: string;
 	provider?: string;
+	/**
+	 * pi's trigger (`manual` | `threshold` | `overflow`), distinct from
+	 * `reason`, which is the extension's own dispatch reason (ADR-0161).
+	 */
+	trigger?: CompactionTrigger;
+	/** True when the compaction fired inside an agent run (ADR-0161). */
+	inRun?: boolean;
+	/** True when pi cut inside a turn (turn-prefix messages were summarized). */
+	isSplitTurn?: boolean;
+	/**
+	 * Threshold fires the when-policy deferred since the previous committed
+	 * compaction, whatever finally committed (a proactive `manual` fire that
+	 * followed two deferrals records 2).
+	 */
+	deferrals?: number;
 	costBasis: CostBasis;
 	/** Actual cost of the summarization under `costBasis` semantics (USD). */
 	costUSD?: number;
@@ -281,6 +334,10 @@ export function buildEventRecord(opts: {
 	if (summaryTokens !== undefined) record.summaryTokens = summaryTokens;
 	if (pending.model !== undefined) record.model = pending.model;
 	if (pending.provider !== undefined) record.provider = pending.provider;
+	if (pending.trigger !== undefined) record.trigger = pending.trigger;
+	if (pending.inRun !== undefined) record.inRun = pending.inRun;
+	if (pending.isSplitTurn !== undefined) record.isSplitTurn = pending.isSplitTurn;
+	if (pending.deferrals !== undefined) record.deferrals = pending.deferrals;
 	if (pending.metrics !== undefined) record.metrics = pending.metrics;
 
 	if (normalizedUsage !== undefined) {
@@ -315,14 +372,129 @@ export function buildEventRecord(opts: {
 	return record;
 }
 
+/**
+ * One JSONL line for a failed or aborted compaction attempt (ADR-0163).
+ * `stage` says whether this extension's `session_before_compact` reached
+ * dispatch and stashed a slot (`post-dispatch`, slot fields present) or
+ * not (`pre-dispatch`: pi fired the failure without a preceding hook run
+ * for this attempt, or an earlier extension cancelled before our handler).
+ */
+export interface CompactionFailedRecord {
+	kind: "compaction_failed";
+	ts: string;
+	sessionId: string;
+	policy: string;
+	stage: "pre-dispatch" | "post-dispatch";
+	/** `session_compact_failed.reason`, falling back to the stashed trigger. */
+	trigger?: CompactionTrigger;
+	aborted: boolean;
+	willRetry: boolean;
+	fromExtension: boolean;
+	/** pi's error text: control characters replaced, capped at 512 chars. */
+	errorMessage?: string;
+	inRun?: boolean;
+	deferrals?: number;
+	// From the stashed slot when the attempt reached dispatch.
+	mode?: string;
+	path?: CompactionPath;
+	reason?: string;
+	rung?: string;
+	tokensBefore?: number;
+	/** Dispatch start to the failure event. */
+	latencyMs?: number;
+	model?: string;
+	provider?: string;
+	isSplitTurn?: boolean;
+}
+
+/** Any events.jsonl line. */
+export type LedgerRecord = CompactionEventRecord | CompactionFailedRecord;
+
+const FAILED_ERROR_MESSAGE_MAX_CHARS = 512;
+
+/** Coerce pi's error text for the ledger: control characters out, length capped. */
+function sanitizeErrorMessage(value: unknown): string | undefined {
+	if (value === undefined || value === null) return undefined;
+	let raw: string;
+	if (typeof value === "string") {
+		raw = value;
+	} else {
+		// pi types errorMessage as a string; anything else is recorded as JSON
+		// rather than through Object's default "[object Object]" form.
+		try {
+			raw = JSON.stringify(value) ?? "[unserializable]";
+		} catch {
+			raw = "[unserializable]";
+		}
+	}
+	const text = raw.replace(/\p{Cc}/gu, "?");
+	// Cap is inclusive of the truncation marker: never longer than 512.
+	return text.length > FAILED_ERROR_MESSAGE_MAX_CHARS
+		? `${text.slice(0, FAILED_ERROR_MESSAGE_MAX_CHARS - 1)}…`
+		: text;
+}
+
+export function buildFailedRecord(opts: {
+	sessionId: string;
+	/** The stashed slot, when this extension's hook reached dispatch. */
+	pending?: PendingEvent;
+	event: {
+		reason?: unknown;
+		aborted?: unknown;
+		willRetry?: unknown;
+		fromExtension?: unknown;
+		errorMessage?: unknown;
+	};
+	/** Live phase-state readings; used only when no slot exists (pre-dispatch). */
+	inRun: boolean;
+	deferrals: number;
+	now: number;
+	ts: string;
+	policy: string;
+}): CompactionFailedRecord {
+	const { pending, event } = opts;
+	const record: CompactionFailedRecord = {
+		kind: "compaction_failed",
+		ts: opts.ts,
+		sessionId: opts.sessionId,
+		policy: opts.policy,
+		stage: pending ? "post-dispatch" : "pre-dispatch",
+		aborted: event.aborted === true,
+		willRetry: event.willRetry === true,
+		fromExtension: event.fromExtension === true,
+		// Same time base as a committed row: the slot's dispatch-time reading
+		// when there is one, the live phase state only pre-dispatch.
+		inRun: pending?.inRun ?? opts.inRun,
+		deferrals: pending?.deferrals ?? opts.deferrals,
+	};
+	const trigger = normalizeTrigger(event.reason) ?? pending?.trigger;
+	if (trigger !== undefined) record.trigger = trigger;
+	const errorMessage = sanitizeErrorMessage(event.errorMessage);
+	if (errorMessage !== undefined) record.errorMessage = errorMessage;
+	if (pending) {
+		record.mode = pending.mode;
+		record.path = pending.path;
+		if (pending.reason !== undefined) record.reason = pending.reason;
+		if (pending.rung !== undefined) record.rung = pending.rung;
+		record.tokensBefore = pending.tokensBefore;
+		record.latencyMs = Math.max(0, Math.round(opts.now - pending.t0));
+		if (pending.model !== undefined) record.model = pending.model;
+		if (pending.provider !== undefined) record.provider = pending.provider;
+		if (pending.isSplitTurn !== undefined) record.isSplitTurn = pending.isSplitTurn;
+	}
+	return record;
+}
+
 /** Append one record as a JSONL line, creating the directory as needed. */
 export async function appendEvent(
-	record: CompactionEventRecord,
+	record: LedgerRecord,
 	agentDir?: string,
 ): Promise<void> {
 	const file = eventsLogPath(agentDir);
 	await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
-	await fs.appendFile(file, `${JSON.stringify(record)}\n`, "utf8");
+	// 0600 on create (ADR-0163: failed rows carry provider error text); an
+	// existing file keeps its mode.
+	await fs.appendFile(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 // Exported for tests.
